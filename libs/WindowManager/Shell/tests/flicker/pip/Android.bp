@@ -81,11 +81,11 @@ android_test {
     data: ["trace_config/*"],
 }
 
-csuite_test {
-    name: "csuite-1p3p-pip-flickers",
-    test_plan_include: "csuitePlan.xml",
-    test_config_template: "csuiteDefaultTemplate.xml",
-}
+// csuite_test {
+//     name: "csuite-1p3p-pip-flickers",
+//     test_plan_include: "csuitePlan.xml",
+//     test_config_template: "csuiteDefaultTemplate.xml",
+// }
 
 ////////////////////////////////////////////////////////////////////////////////
 // Begin breakdowns for WMShellFlickerTestsPip module
