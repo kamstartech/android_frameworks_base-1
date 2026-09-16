@@ -687,6 +687,18 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     boolean mPendingMetaAction;
     boolean mPendingCapsLockToggle;
 
+    // Kaos (HybridOS): downTime of a KEYCODE_VOICE_ASSIST key-down that was
+    // passed through to the foreground app because the Kaos phosh display
+    // overlay was shown (sys.kaos.display_shown=1). The matching key-up must
+    // be consumed even though the overlay (and the property) may already be
+    // gone by the time it arrives — otherwise hiding the overlay on key-down
+    // would immediately relaunch the assistant on key-up. -1 = none.
+    // Also consulted in interceptKeyBeforeDispatching() to keep
+    // interceptSystemKeysAndShortcuts() (and everything downstream of it,
+    // including KeyGestureController) from reclaiming the same down event a
+    // moment later -- see the comment there.
+    private long mKaosVoiceAssistDownTime = -1;
+
     // Tracks user-customisable behavior for certain key events
     private Action mBackLongPressAction;
     private Action mHomeLongPressAction;
@@ -838,6 +850,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     private static final int MSG_SYSTEM_KEY_PRESS = 21;
     private static final int MSG_HANDLE_ALL_APPS = 22;
     private static final int MSG_LAUNCH_ASSIST = 23;
+    private static final int MSG_LAUNCH_ALICE = 102;
     private static final int MSG_RINGER_TOGGLE_CHORD = 24;
     private static final int MSG_SWITCH_KEYBOARD_LAYOUT = 25;
     private static final int MSG_SET_DEFERRED_KEY_ACTIONS_EXECUTABLE = 27;
@@ -900,6 +913,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                     final Long eventTime = (Long) msg.obj;
                     launchAssistAction(null /* hint */, deviceId, eventTime,
                             AssistUtils.INVOCATION_TYPE_ASSIST_BUTTON);
+                    break;
+                case MSG_LAUNCH_ALICE:
+                    launchAlice();
                     break;
                 case MSG_LAUNCH_VOICE_ASSIST_WITH_WAKE_LOCK:
                     launchVoiceAssistWithWakeLock();
@@ -1644,9 +1660,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 mPowerKeyHandled = true;
                 performHapticFeedback(HapticFeedbackConstants.ASSISTANT_BUTTON,
                         "Power - Long Press - Go To Assistant");
-                final int powerKeyDeviceId = INVALID_INPUT_DEVICE_ID;
-                launchAssistAction(null, powerKeyDeviceId, eventTime,
-                        AssistUtils.INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS);
+                boolean alicePowerEnabled = Settings.System.getIntForUser(mContext.getContentResolver(),
+                        "alice_power_trigger_enabled", 0, mCurrentUserId) == 1;
+                if (alicePowerEnabled) {
+                    launchAlice();
+                } else {
+                    final int powerKeyDeviceId = INVALID_INPUT_DEVICE_ID;
+                    launchAssistAction(null, powerKeyDeviceId, eventTime,
+                            AssistUtils.INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS);
+                }
                 break;
             case LONG_PRESS_POWER_TORCH:
                 mPowerKeyHandled = true;
@@ -2245,8 +2267,14 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 notifyKeyGestureCompleted(event, KeyGestureEvent.KEY_GESTURE_TYPE_APP_SWITCH);
                 break;
             case SEARCH:
-                launchAssistAction(null, event.getDeviceId(), event.getEventTime(),
-                       assistInvocationType);
+                boolean aliceHomeEnabled = Settings.System.getIntForUser(mContext.getContentResolver(),
+                        "alice_home_trigger_enabled", 0, mCurrentUserId) == 1;
+                if (aliceHomeEnabled) {
+                    launchAlice();
+                } else {
+                    launchAssistAction(null, event.getDeviceId(), event.getEventTime(),
+                           assistInvocationType);
+                }
                 notifyKeyGestureCompleted(event, KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_ASSISTANT);
                 break;
             case VOICE_SEARCH:
@@ -3891,7 +3919,21 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             mConsumedKeysForDevice.put(deviceId, consumedKeys);
         }
 
-        if (interceptSystemKeysAndShortcuts(focusedToken, event)
+        // Kaos (HybridOS): a KEYCODE_VOICE_ASSIST down that interceptKeyBeforeQueueing()
+        // already decided to pass through to the foreground Kaos app (sys.kaos.display_shown=1
+        // -- see mKaosVoiceAssistDownTime) must not be reclaimed here. Both
+        // interceptSystemKeysAndShortcutsOld/New and, downstream of the "New" path,
+        // KeyGestureController's own KEYCODE_VOICE_ASSIST case unconditionally consume the
+        // key with a "should be handled in interceptKeyBeforeQueueing" Slog.wtf -- which,
+        // despite that comment, runs *after* interceptKeyBeforeQueueing and overrides its
+        // decision, since queueing and dispatching are independent interception points and
+        // stock AOSP has no Kaos awareness. Skipping the call entirely for exactly the down
+        // event Kaos already claimed is a single guard that covers every one of those
+        // consumers, instead of patching each downstream WTF stub separately.
+        boolean kaosClaimedThisKey = event.getAction() == KeyEvent.ACTION_DOWN
+                && keyCode == KeyEvent.KEYCODE_VOICE_ASSIST
+                && mKaosVoiceAssistDownTime == event.getDownTime();
+        if (!kaosClaimedThisKey && interceptSystemKeysAndShortcuts(focusedToken, event)
                 && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             consumedKeys.add(keyCode);
             return keyConsumed;
@@ -6302,14 +6344,47 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 break;
             }
             case KeyEvent.KEYCODE_VOICE_ASSIST: {
-                if (!down) {
+                // Kaos (HybridOS) display overlay: while the phosh display
+                // surface is shown (sys.kaos.display_shown=1, maintained by
+                // kaos-display-bridge), the hardware AI button belongs to the
+                // foreground app — pass the key through so
+                // PhoshDisplayActivity can dismiss the overlay on key-down.
+                // The assistant is NOT launched in this state. The matching
+                // key-up is consumed via mKaosVoiceAssistDownTime because the
+                // app hides the overlay (flipping the property back to 0)
+                // before the up event reaches policy.
+                final boolean kaosShown =
+                        "1".equals(SystemProperties.get("sys.kaos.display_shown"));
+                Slog.i(TAG, "kaos voice assist: down=" + down + " shown=" + kaosShown);
+                if (down) {
+                    if (kaosShown) {
+                        mKaosVoiceAssistDownTime = event.getDownTime();
+                        break; // pass through to the Kaos app
+                    }
+                    mKaosVoiceAssistDownTime = -1;
+                    // Stock behavior consumes the key-down; only the key-up
+                    // launches the assistant.
+                    result &= ~ACTION_PASS_TO_USER;
+                    break;
+                }
+                if (mKaosVoiceAssistDownTime == event.getDownTime()) {
+                    mKaosVoiceAssistDownTime = -1;
+                    break; // consumed: matching down went to the Kaos app
+                }
+                mKaosVoiceAssistDownTime = -1;
+                boolean aliceEnabled = Settings.System.getIntForUser(mContext.getContentResolver(),
+                        "alice_trigger_enabled", 0, mCurrentUserId) == 1;
+                if (aliceEnabled) {
+                    mHandler.removeMessages(MSG_LAUNCH_ALICE);
+                    mHandler.sendMessage(mHandler.obtainMessage(MSG_LAUNCH_ALICE));
+                } else {
                     mBroadcastWakeLock.acquire();
                     Message msg = mHandler.obtainMessage(MSG_LAUNCH_VOICE_ASSIST_WITH_WAKE_LOCK);
                     msg.setAsynchronous(true);
                     msg.sendToTarget();
-                    notifyKeyGestureCompleted(event,
-                            KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_VOICE_ASSISTANT);
                 }
+                notifyKeyGestureCompleted(event,
+                        KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_VOICE_ASSISTANT);
                 result &= ~ACTION_PASS_TO_USER;
                 break;
             }
@@ -6774,6 +6849,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         }
         startActivityAsUser(voiceIntent, UserHandle.CURRENT_OR_SELF);
         mBroadcastWakeLock.release();
+    }
+
+    private void launchAlice() {
+        if (mAssistUtils != null) {
+            mAssistUtils.showSessionForActiveService(new Bundle(), 
+                AssistUtils.INVOCATION_TYPE_ASSIST_BUTTON, null, null, null);
+        }
     }
 
     BroadcastReceiver mDockReceiver = new BroadcastReceiver() {
